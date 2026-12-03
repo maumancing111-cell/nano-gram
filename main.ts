@@ -150,6 +150,12 @@ function verify(puzzle, grid){
   return true;
 }
 
+function lineMatches(cells, clue){
+  const o=[]; let r=0;
+  for(const c of cells){ if(c===FILLED) r++; else if(r){o.push(r);r=0;} }
+  if(r) o.push(r);
+  return o.length===clue.length && o.every((v,i)=>v===clue[i]);
+}
 function lineSolve(puzzle, grid, budget, dirtyRows=null, dirtyCols=null){
   const {width:W,height:H,rows,cols}=puzzle;
   const rowDirty=dirtyRows??new Uint8Array(H).fill(1);
@@ -163,7 +169,7 @@ function lineSolve(puzzle, grid, budget, dirtyRows=null, dirtyCols=null){
       if(!rowDirty[y]) continue; rowDirty[y]=0;
       let unknown=0;
       for(let x=0;x<W;x++){ rowBuf[x]=grid[y*W+x]; if(rowBuf[x]===UNKNOWN) unknown++; }
-      if(unknown===0) continue;
+      if(unknown===0){ if(!lineMatches(rowBuf, rows[y])) return {status:'contradiction',work}; continue; }
       if(++work>budget) return {status:'stuck',work};
       if(!solveLine(rowBuf,rows[y],rowOut)) return {status:'contradiction',work};
       for(let x=0;x<W;x++) if(rowOut[x]!==rowBuf[x]){ grid[y*W+x]=rowOut[x]; colDirty[x]=1; more=true; }
@@ -172,7 +178,7 @@ function lineSolve(puzzle, grid, budget, dirtyRows=null, dirtyCols=null){
       if(!colDirty[x]) continue; colDirty[x]=0;
       let unknown=0;
       for(let y=0;y<H;y++){ colBuf[y]=grid[y*W+x]; if(colBuf[y]===UNKNOWN) unknown++; }
-      if(unknown===0) continue;
+      if(unknown===0){ if(!lineMatches(colBuf, cols[x])) return {status:'contradiction',work}; continue; }
       if(++work>budget) return {status:'stuck',work};
       if(!solveLine(colBuf,cols[x],colOut)) return {status:'contradiction',work};
       for(let y=0;y<H;y++) if(colOut[y]!==colBuf[y]){ grid[y*W+x]=colOut[y]; rowDirty[y]=1; more=true; }
@@ -478,6 +484,404 @@ function makeSolver(puzzle, opts={}){
   return {solution: sol, work, nodes, probes, lineBranches, cellBranches, complete:!out, solved:!!sol};
 }
 
+class TrailSolver {
+  constructor(puzzle, opts={}){
+    this.p=puzzle; this.W=puzzle.width; this.H=puzzle.height;
+    this.grid=new Int8Array(this.W*this.H);
+    this.trail=new Int32Array(this.W*this.H*4);
+    this.trailLen=0;
+    this.work=0; this.nodes=0; this.maxDepth=0; this.lineBranches=0; this.cellBranches=0;
+    this.nodeLimit=opts.nodeLimit??100000;
+    this.lineBranchCap=opts.lineBranchCap??64;
+    this.rowBuf=new Int8Array(this.W); this.rowOut=new Int8Array(this.W);
+    this.colBuf=new Int8Array(this.H); this.colOut=new Int8Array(this.H);
+    this.rowQ=new Int32Array(this.H); this.colQ=new Int32Array(this.W);
+    this.rowInQ=new Uint8Array(this.H); this.colInQ=new Uint8Array(this.W);
+    this.bestUnknown=Infinity; this.bestGrid=null;
+    this.belief=null; this.baseTrail=0;
+  }
+  loadGrid(g){
+    this.grid.set(g);
+    this.trailLen=0;
+    this.baseTrail=0;
+  }
+  // branch cell: most confident unknown by BP belief if available, else marginal
+  pickBPCell(){
+    if(!this.belief) return null;
+    let best=-1, bestConf=-1, bestVal=FILLED;
+    for(let i=0;i<this.grid.length;i++){
+      if(this.grid[i]!==UNKNOWN) continue;
+      const conf=Math.abs(this.belief[i]-0.5);
+      if(conf>bestConf){ bestConf=conf; best=i; bestVal=this.belief[i]>=0.5?FILLED:EMPTY; }
+    }
+    return best<0?null:{cell:best, firstVal:bestVal};
+  }
+  setCell(c, v){
+    if(this.grid[c]!==UNKNOWN) return this.grid[c]===v;
+    this.grid[c]=v; this.trail[this.trailLen++]=c;
+    return true;
+  }
+  undoTo(n){
+    while(this.trailLen>n){ this.grid[this.trail[--this.trailLen]]=UNKNOWN; }
+  }
+  // propagate with dirty queues; returns 'solved'|'stuck'|'contradiction'
+  propagate(){
+    const {p, W, H} = this;
+    let rq=0, rh=0, cq=0, ch=0;
+    for(let y=0;y<H;y++){ this.rowQ[rh++]=y; this.rowInQ[y]=1; }
+    for(let x=0;x<W;x++){ this.colQ[ch++]=x; this.colInQ[x]=1; }
+    while(rh>0 || ch>0){
+      while(rh>0){
+        const y=this.rowQ[--rh]; this.rowInQ[y]=0;
+        let unk=0; for(let x=0;x<W;x++){ this.rowBuf[x]=this.grid[y*W+x]; if(this.rowBuf[x]===UNKNOWN) unk++; }
+        if(unk===0){ if(!lineMatches(this.rowBuf, p.rows[y])) return 'contradiction'; continue; }
+        this.work++;
+        if(!solveLine(this.rowBuf, p.rows[y], this.rowOut)) return 'contradiction';
+        for(let x=0;x<W;x++) if(this.rowOut[x]!==this.rowBuf[x]){
+          const c=y*W+x; this.grid[c]=this.rowOut[x]; this.trail[this.trailLen++]=c;
+          if(!this.colInQ[x]){ this.colQ[ch++]=x; this.colInQ[x]=1; }
+        }
+      }
+      while(ch>0){
+        const x=this.colQ[--ch]; this.colInQ[x]=0;
+        let unk=0; for(let y=0;y<H;y++){ this.colBuf[y]=this.grid[y*W+x]; if(this.colBuf[y]===UNKNOWN) unk++; }
+        if(unk===0){ if(!lineMatches(this.colBuf, p.cols[x])) return 'contradiction'; continue; }
+        this.work++;
+        if(!solveLine(this.colBuf, p.cols[x], this.colOut)) return 'contradiction';
+        for(let y=0;y<H;y++) if(this.colOut[y]!==this.colBuf[y]){
+          const c=y*W+x; this.grid[c]=this.colOut[y]; this.trail[this.trailLen++]=c;
+          if(!this.rowInQ[y]){ this.rowQ[rh++]=y; this.rowInQ[y]=1; }
+        }
+      }
+    }
+    for(let i=0;i<this.grid.length;i++) if(this.grid[i]===UNKNOWN) return 'stuck';
+    return verify(this.p, this.grid) ? 'solved' : 'contradiction';
+  }
+  // propagate after a single-cell / line assignment: only its row+col are dirty initially
+  propagateFrom(cells){
+    const {p, W, H} = this;
+    let rq=0, rh=0, cq=0, ch=0;
+    const pushRow=y=>{ if(!this.rowInQ[y]){ this.rowQ[rh++]=y; this.rowInQ[y]=1; } };
+    const pushCol=x=>{ if(!this.colInQ[x]){ this.colQ[ch++]=x; this.colInQ[x]=1; } };
+    for(const c of cells){ pushRow((c/W)|0); pushCol(c%W); }
+    while(rh>0 || ch>0){
+      while(rh>0){
+        const y=this.rowQ[--rh]; this.rowInQ[y]=0;
+        let unk=0; for(let x=0;x<W;x++){ this.rowBuf[x]=this.grid[y*W+x]; if(this.rowBuf[x]===UNKNOWN) unk++; }
+        if(unk===0){ if(!lineMatches(this.rowBuf, p.rows[y])) return 'contradiction'; continue; }
+        this.work++;
+        if(!solveLine(this.rowBuf, p.rows[y], this.rowOut)) return 'contradiction';
+        for(let x=0;x<W;x++) if(this.rowOut[x]!==this.rowBuf[x]){
+          const c=y*W+x; this.grid[c]=this.rowOut[x]; this.trail[this.trailLen++]=c;
+          pushCol(x);
+        }
+      }
+      while(ch>0){
+        const x=this.colQ[--ch]; this.colInQ[x]=0;
+        let unk=0; for(let y=0;y<H;y++){ this.colBuf[y]=this.grid[y*W+x]; if(this.colBuf[y]===UNKNOWN) unk++; }
+        if(unk===0){ if(!lineMatches(this.colBuf, p.cols[x])) return 'contradiction'; continue; }
+        this.work++;
+        if(!solveLine(this.colBuf, p.cols[x], this.colOut)) return 'contradiction';
+        for(let y=0;y<H;y++) if(this.colOut[y]!==this.colBuf[y]){
+          const c=y*W+x; this.grid[c]=this.colOut[y]; this.trail[this.trailLen++]=c;
+          pushRow(y);
+        }
+      }
+    }
+    for(let i=0;i<this.grid.length;i++) if(this.grid[i]===UNKNOWN) return 'stuck';
+    return verify(this.p, this.grid) ? 'solved' : 'contradiction';
+  }
+  unknowns(){
+    let n=0; for(let i=0;i<this.grid.length;i++) if(this.grid[i]===UNKNOWN) n++;
+    return n;
+  }
+  // choose branching: line with smallest placement count among fewest-unknown lines
+  pickBranch(){
+    const {p,W,H}=this;
+    const cands=[];
+    for(let y=0;y<H;y++){ let n=0; for(let x=0;x<W;x++) if(this.grid[y*W+x]===UNKNOWN) n++; if(n>0) cands.push({isRow:true,idx:y,n}); }
+    for(let x=0;x<W;x++){ let n=0; for(let y=0;y<H;y++) if(this.grid[y*W+x]===UNKNOWN) n++; if(n>0) cands.push({isRow:false,idx:x,n}); }
+    cands.sort((a,b)=>a.n-b.n);
+    const take=Math.min(10, cands.length);
+    let best=null;
+    for(let i=0;i<take;i++){
+      const c=cands[i];
+      let line;
+      if(c.isRow){ for(let x=0;x<W;x++) this.rowBuf[x]=this.grid[c.idx*W+x]; line=this.rowBuf; }
+      else { for(let y=0;y<H;y++) this.colBuf[y]=this.grid[y*W+c.idx]; line=this.colBuf; }
+      const clue=c.isRow?p.rows[c.idx]:p.cols[c.idx];
+      const cnt=countPlacements(line, clue, this.lineBranchCap+1);
+      this.work++;
+      if(cnt<=1) return {type:'line', line:c, count:cnt, first:cands[0]};
+      if(!best || cnt<best.count) best={isRow:c.isRow, idx:c.idx, count:cnt};
+    }
+    return {type:'cell', first:cands[0], lineCount: best?best.count:Infinity, line:best};
+  }
+  branchMarginal(first){
+    const {p,W}=this;
+    let line, clue;
+    if(first.isRow){ for(let x=0;x<W;x++) this.rowBuf[x]=this.grid[first.idx*W+x]; line=this.rowBuf; clue=p.rows[first.idx]; }
+    else { for(let y=0;y<p.height;y++) this.colBuf[y]=this.grid[y*W+first.idx]; line=this.colBuf; clue=p.cols[first.idx]; }
+    const {total, filled}=countMarginals(line, clue);
+    if(total===0) return null;
+    let bestCell=-1, bestScore=-1, bestVal=FILLED;
+    for(let i=0;i<line.length;i++){
+      if(line[i]!==UNKNOWN) continue;
+      const m=filled[i]/total;
+      const s=Math.abs(m-0.5);
+      if(s>bestScore){ bestScore=s; bestCell= first.isRow? first.idx*W+i : i*W+first.idx; bestVal= m>=0.5?FILLED:EMPTY; }
+    }
+    return bestCell<0?null:{cell:bestCell, firstVal:bestVal, score:bestScore};
+  }
+  // Trail-based DFS: line-placement branching (count==2) first, then BP-guided cell branching.
+  // Assumes grid loaded via loadGrid and propagate() already called; baseTrail is set by caller.
+  searchTrail(nodeLimit){
+    const self=this;
+    let nodes=0;
+    function rec(depth){
+      nodes++;
+      if(nodes>nodeLimit) return null;
+      if(depth>self.maxDepth) self.maxDepth=depth;
+      const pick=self.pickBranch();
+      if(pick.line && pick.line.count>=2 && pick.line.count<=self.lineBranchCap){
+        self.lineBranches++;
+        const {isRow, idx}=pick.line;
+        let line;
+        if(isRow){ for(let x=0;x<self.W;x++) self.rowBuf[x]=self.grid[idx*self.W+x]; line=self.rowBuf; }
+        else { for(let y=0;y<self.H;y++) self.colBuf[y]=self.grid[y*self.W+idx]; line=self.colBuf; }
+        const clue=isRow?self.p.rows[idx]:self.p.cols[idx];
+        const pls=enumPlacements(line, clue, self.lineBranchCap);
+        if(self.belief){
+          const logit=(b)=>{ const x=Math.max(1e-9, Math.min(1-1e-9, b)); return Math.log(x/(1-x)); };
+          for(const pl of pls){
+            let sc=0;
+            for(let i=0;i<pl.length;i++){
+              const c=isRow? idx*self.W+i : i*self.W+idx;
+              const l=logit(self.belief[c]);
+              sc+= pl[i]? l : -l;
+            }
+            pl._sc=sc;
+          }
+          pls.sort((a,b)=>b._sc-a._sc);
+        }
+        for(const pl of pls){
+          const mark=self.trailLen;
+          const changed=[]; let ok=true;
+          for(let i=0;i<pl.length;i++){
+            const c=isRow? idx*self.W+i : i*self.W+idx;
+            const v=pl[i]?FILLED:EMPTY;
+            if(self.grid[c]===UNKNOWN){ self.grid[c]=v; self.trail[self.trailLen++]=c; changed.push(c); }
+            else if(self.grid[c]!==v){ ok=false; break; }
+          }
+          if(ok){
+            const st=self.propagateFrom(changed);
+            if(st==='solved') return self.grid.slice();
+            if(st==='stuck'){
+              const r=rec(depth+1);
+              if(r) return r;
+            }
+          }
+          self.undoTo(mark);
+          if(nodes>nodeLimit) return null;
+        }
+        return null;
+      }
+      // cell branching
+      self.cellBranches++;
+      const bpCell=self.pickBPCell();
+      let cell, order;
+      if(bpCell){ cell=bpCell.cell; order=[bpCell.firstVal, bpCell.firstVal===FILLED?EMPTY:FILLED]; }
+      else {
+        const bm=pick.first? self.branchMarginal(pick.first): null;
+        if(!bm) return null;
+        cell=bm.cell; order=[bm.firstVal, bm.firstVal===FILLED?EMPTY:FILLED];
+      }
+      for(const v of order){
+        const mark=self.trailLen;
+        self.grid[cell]=v; self.trail[self.trailLen++]=cell;
+        const st=self.propagateFrom([cell]);
+        if(st==='solved') return self.grid.slice();
+        if(st==='stuck'){
+          const r=rec(depth+1);
+          if(r) return r;
+        }
+        self.undoTo(mark);
+        if(nodes>nodeLimit) return null;
+      }
+      return null;
+    }
+    const r=rec(0);
+    this._trailNodes=nodes;
+    return r;
+  }
+}
+
+const LOG = Math.log;
+function lse(a,b){ if(a===-Infinity) return b; if(b===-Infinity) return a; const m=Math.max(a,b); return m+LOG(Math.exp(a-m)+Math.exp(b-m)); }
+function weightedMarginals(line, clue, prior){
+  const L=line.length, k=clue.length;
+  const W=L+1;
+  const logP=new Float64Array(L), logQ=new Float64Array(L);
+  for(let i=0;i<L;i++){
+    const l=prior[i];
+    // p = sigmoid(l), stable
+    logP[i]= l>=0 ? -LOG(1+Math.exp(-l)) : l-LOG(1+Math.exp(l));
+    logQ[i]= l>=0 ? -LOG(1+Math.exp(l)) : -l-LOG(1+Math.exp(-l));
+    // log(1-p): if l>=0, -log(1+exp(l)); else -l - log(1+exp(-l))? check: 1-p = 1/(1+exp(l)); log = -log(1+exp(l)). For l<0: -log(1+exp(l)) fine directly.
+    logQ[i]= -LOG(1+Math.exp(l));
+    logP[i]= -LOG(1+Math.exp(-l));
+  }
+  // prefix sums of logP for block weights, and logQ for gaps
+  const preP=new Float64Array(L+1), preQ=new Float64Array(L+1);
+  for(let i=0;i<L;i++){ preP[i+1]=preP[i]+logP[i]; preQ[i+1]=preQ[i]+logQ[i]; }
+  const NEG=-1e100;
+  // alpha[j][i]: log weight of placing first j blocks in first i cells
+  const alpha=new Float64Array((k+1)*W).fill(NEG);
+  // alpha[0][i]: all empty in [0,i): need no FILLED cells
+  alpha[0]=0;
+  for(let i=1;i<=L;i++){
+    if(line[i-1]===FILLED) alpha[i]=NEG;
+    else alpha[i]=alpha[i-1]===NEG?NEG:alpha[i-1]+logQ[i-1];
+  }
+  for(let j=1;j<=k;j++){
+    const len=clue[j-1];
+    alpha[j*W]=NEG;
+    for(let i=1;i<=L;i++){
+      let v=NEG;
+      // cell i-1 empty
+      if(line[i-1]!==FILLED && alpha[j*W+i-1]!==NEG) v=alpha[j*W+i-1]+logQ[i-1];
+      // block j ends at i
+      const s=i-len;
+      if(s>=0){
+        let ok=true;
+        for(let t=s;t<i;t++) if(line[t]===EMPTY){ ok=false; break; }
+        if(ok){
+          const blockW=preP[i]-preP[s];
+          if(j===1){
+            if(alpha[s]!==NEG) v=lse(v, alpha[s]+blockW);
+          } else if(s>=1 && line[s-1]!==FILLED && alpha[(j-1)*W+s-1]!==NEG){
+            v=lse(v, alpha[(j-1)*W+s-1]+logQ[s-1]+blockW);
+          }
+        }
+      }
+      alpha[j*W+i]=v;
+    }
+  }
+  const total=alpha[k*W+L];
+  if(total===NEG || total<-1e90) return null;
+  // beta[j][i]: log weight of placing blocks j..k-1 in cells [i,L)
+  const beta=new Float64Array((k+1)*W).fill(NEG);
+  beta[k*W+L]=0;
+  for(let i=L-1;i>=0;i--){
+    if(line[i]===FILLED) beta[k*W+i]=NEG;
+    else beta[k*W+i]=beta[k*W+i+1]===NEG?NEG:beta[k*W+i+1]+logQ[i];
+  }
+  for(let j=k-1;j>=0;j--){
+    const len=clue[j];
+    beta[j*W+L]=NEG;
+    for(let i=L-1;i>=0;i--){
+      let v=NEG;
+      if(line[i]!==FILLED && beta[j*W+i+1]!==NEG) v=beta[j*W+i+1]+logQ[i];
+      const e=i+len;
+      if(e<=L){
+        let ok=true;
+        for(let t=i;t<e;t++) if(line[t]===EMPTY){ ok=false; break; }
+        if(ok){
+          const blockW=preP[e]-preP[i];
+          if(j===k-1){
+            if(beta[k*W+e]!==NEG) v=lse(v, beta[k*W+e]+blockW);
+          } else if(e<L && line[e]!==FILLED && beta[(j+1)*W+e+1]!==NEG){
+            v=lse(v, beta[(j+1)*W+e+1]+logQ[e]+blockW);
+          }
+        }
+      }
+      beta[j*W+i]=v;
+    }
+  }
+  // marginal log-odds per cell
+  const out=new Float64Array(L);
+  for(let c=0;c<L;c++){
+    if(line[c]===FILLED){ out[c]=1e9; continue; }
+    if(line[c]===EMPTY){ out[c]=-1e9; continue; }
+    // log P(filled) = logsumexp over blocks j, starts s covering c of alpha_before + blockW + beta_after
+    // log P(empty) = alpha[j][c] + logQ[c] + beta[j][c+1] summed over j
+    let lf=NEG, le=NEG;
+    for(let j=0;j<=k;j++){
+      const a=alpha[j*W+c], b=beta[j*W+c+1];
+      if(a!==NEG && b!==NEG) le=lse(le, a+logQ[c]+b);
+    }
+    for(let j=0;j<k;j++){
+      const len=clue[j];
+      for(let s=Math.max(0,c-len+1); s<=c && s+len<=L; s++){
+        let ok=true;
+        for(let t=s;t<s+len;t++) if(line[t]===EMPTY){ ok=false; break; }
+        if(!ok) continue;
+        const e=s+len;
+        let before, after;
+        if(j===0) before=alpha[s];
+        else { if(s<1 || line[s-1]===FILLED) continue; before=alpha[j*W+s-1]+logQ[s-1]; }
+        if(j===k-1) after=beta[k*W+e];
+        else { if(e>=L || line[e]===FILLED) continue; after=beta[(j+1)*W+e+1]+logQ[e]; }
+        if(before===NEG || after===NEG) continue;
+        lf=lse(lf, before+(preP[e]-preP[s])+after);
+      }
+    }
+    // note: lf/le as computed are log weights (not normalized by total separately? alpha+beta both include full-line weights, so lf and le are log of (total * marginal)?? 
+    // alpha[j][c] includes weights of cells [0,c), beta[j][c+1] includes [c+1,L), plus logQ[c] => total weight of placements where c empty. Similarly lf. So marginal = exp(lf)/(exp(lf)+exp(le)), logodds = lf-le.
+    out[c]=lf-le;
+  }
+  return out;
+}
+
+// ---------- v2: loopy belief propagation + BP-guided trail DFS ----------
+// Belief propagation over the row/col factor graph (log-domain forward/backward
+// per line, extrinsic messages, damping 0.5, 40 iterations, fixed work count).
+// Cells with belief >0.99 / <0.01 are fixed, line-solved, then finished with
+// the trail DFS below. Deterministic: fixed iteration count, no wall clock.
+
+function runBP(puzzle, iters, damp){
+  const {width:W,height:H,rows,cols}=puzzle;
+  const rowMsg=new Float64Array(W*H), colMsg=new Float64Array(W*H);
+  const lineR=new Int8Array(Math.max(W,H)), lineC=new Int8Array(Math.max(W,H));
+  const priorR=new Float64Array(Math.max(W,H)), priorC=new Float64Array(Math.max(W,H));
+  for(let it=0; it<iters; it++){
+    for(let y=0;y<H;y++){
+      for(let x=0;x<W;x++){ lineR[x]=0; priorR[x]=colMsg[y*W+x]; }
+      const post=weightedMarginals(lineR.subarray(0,W), rows[y], priorR.subarray(0,W));
+      if(!post) return null;
+      for(let x=0;x<W;x++){ const extr=Math.max(-30, Math.min(30, post[x]-colMsg[y*W+x])); rowMsg[y*W+x]=(1-damp)*rowMsg[y*W+x]+damp*extr; }
+    }
+    for(let x=0;x<W;x++){
+      for(let y=0;y<H;y++){ lineC[y]=0; priorC[y]=rowMsg[y*W+x]; }
+      const post=weightedMarginals(lineC.subarray(0,H), cols[x], priorC.subarray(0,H));
+      if(!post) return null;
+      for(let y=0;y<H;y++){ const extr=Math.max(-30, Math.min(30, post[y]-rowMsg[y*W+x])); colMsg[y*W+x]=(1-damp)*colMsg[y*W+x]+damp*extr; }
+    }
+  }
+  const belief=new Float64Array(W*H);
+  for(let i=0;i<W*H;i++) belief[i]=1/(1+Math.exp(-(rowMsg[i]+colMsg[i])));
+  return belief;
+}
+
+function solveBP(puzzle, nodeLimit){
+  const belief=runBP(puzzle, 40, 0.5);
+  if(!belief) return null;
+  const W=puzzle.width, H=puzzle.height;
+  const grid=new Int8Array(W*H);
+  for(let i=0;i<W*H;i++){ if(belief[i]>0.99) grid[i]=FILLED; else if(belief[i]<0.01) grid[i]=EMPTY; }
+  const r=lineSolve(puzzle, grid, 1000000);
+  if(r.status==='solved') return grid;
+  if(r.status==='contradiction') return null;
+  const s=new TrailSolver(puzzle,{nodeLimit, lineBranchCap:64});
+  s.belief=belief;
+  s.loadGrid(grid);
+  const st=s.propagate();
+  if(st==='solved') return s.grid;
+  if(st==='contradiction') return null;
+  s.baseTrail=s.trailLen;
+  return s.searchTrail(nodeLimit);
+}
+
 // ---------- driver: read /input, solve each puzzle, write /output ----------
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -489,7 +893,7 @@ function budgetFor(p){
   const n = Math.max(p.width, p.height);
   if (n <= 30) return 60000;
   if (n <= 50) return 250000;
-  return 100000;
+  return 15000;
 }
 function gridText(p, grid){
   const rows=[];
@@ -502,10 +906,12 @@ function gridText(p, grid){
 }
 for(const id of readdirSync(IN).sort()){
   const puzzle = readPuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8'));
-  const r = makeSolver(puzzle, { budget: budgetFor(puzzle), smartProbe: true, smartCap: 1000000 });
-  const grid = r.solution ?? new Int8Array(puzzle.width*puzzle.height);
-  // If unsolved, the grid returned by the search is not available; use an all-empty grid (valid format, 0 points).
-  // makeSolver returns only the solution; on failure we fall back to all-empty.
+  const side = Math.max(puzzle.width, puzzle.height);
+  let grid = solveBP(puzzle, side >= 60 ? 20000 : 50000);
+  if(!grid || !verify(puzzle, grid)){
+    const r = makeSolver(puzzle, { budget: budgetFor(puzzle), smartProbe: true, smartCap: 1000000 });
+    grid = (r.solution && verify(puzzle, r.solution)) ? r.solution : new Int8Array(puzzle.width*puzzle.height);
+  }
   mkdirSync(join(OUT, id), { recursive: true });
   writeFileSync(join(OUT, id, 'solution.txt'), gridText(puzzle, grid));
 }
