@@ -882,6 +882,217 @@ function solveBP(puzzle, nodeLimit){
   return s.searchTrail(nodeLimit);
 }
 
+// ---------- v3: A* Hamming-ball repair ----------
+// Last-resort fallback for puzzles the BP+DFS and v1 solver cannot solve.
+// Starts from the BP argmax grid (damping 0.8) and searches flip sets F (cells
+// flipped away from the argmax) with A*: f = |F| + max(ceil(totalCost/2),
+// max(rowCostSum, colCostSum)). Branch: pick the max-cost bad line and try its
+// valid placements within DCAP flips that agree with F. Only attempted when the
+// argmax is already close (total min-flip cost <= 12); otherwise the search
+// space is too large (practice i008: cost 18, stalls at cost 2). Deterministic:
+// fixed BP iterations and a counted expansion cap, never wall clock.
+const MF_MAXK=27, MF_MAXL=73;
+const mfDP=new Float64Array(MF_MAXK*MF_MAXL);
+const mfPZ=new Float64Array(MF_MAXL);
+function minFlipsFast(line, clue){
+  const L=line.length, k=clue.length;
+  const INF=1e9, W=L+1;
+  for(let i=0;i<L;i++) mfPZ[i+1]=mfPZ[i]+(line[i]===0?1:0);
+  const dp=mfDP;
+  for(let j=0;j<=k;j++) for(let i=0;i<=L;i++) dp[j*W+i]=INF;
+  dp[0]=0;
+  for(let i=1;i<=L;i++) dp[i]=dp[i-1]+(line[i-1]===1?1:0);
+  for(let j=1;j<=k;j++){
+    const len=clue[j-1];
+    dp[j*W]=INF;
+    for(let i=1;i<=L;i++){
+      let v=INF;
+      if(dp[j*W+i-1]<INF) v=dp[j*W+i-1]+(line[i-1]===1?1:0);
+      const s=i-len;
+      if(s>=0){
+        const cost=mfPZ[i]-mfPZ[s];
+        let prev;
+        if(j===1) prev=dp[s];
+        else if(s>=1) prev=dp[(j-1)*W+s-1]+(line[s-1]===1?1:0);
+        else prev=INF;
+        if(prev<INF && prev+cost<v) v=prev+cost;
+      }
+      dp[j*W+i]=v;
+    }
+  }
+  return dp[k*W+L];
+}
+// Enumerate placements of `line` (0/1 current values) with clue, within Hamming
+// distance <= dmax, agreeing with `fixed` (-1 free else required 0/1).
+function enumPlacementsWithin(line, clue, fixed, dmax, cap){
+  const L=line.length, k=clue.length;
+  const INF=1e9;
+  const suf=[];
+  for(let j=0;j<=k;j++) suf.push(new Float64Array(L+1).fill(INF));
+  let acc=0;
+  suf[k][L]=0;
+  for(let i=L-1;i>=0;i--){
+    if(fixed[i]===1){ suf[k][i]=INF; }
+    else { acc += line[i]===1?1:0; suf[k][i]=acc; }
+  }
+  for(let j=k-1;j>=0;j--){
+    const len=clue[j];
+    suf[j][L]=INF;
+    for(let i=L-1;i>=0;i--){
+      let best=INF;
+      if(fixed[i]!==1){
+        const c=(line[i]===1?1:0)+suf[j][i+1];
+        if(c<best) best=c;
+      }
+      const e=i+len;
+      if(e<=L){
+        let ok=true, bc=0;
+        for(let t=i;t<e;t++){ if(fixed[t]===0){ ok=false; break; } if(line[t]===0) bc++; }
+        if(ok){
+          if(j===k-1){
+            const c=bc+suf[k][e];
+            if(c<best) best=c;
+          } else if(e<L && fixed[e]!==1){
+            const c=bc+(line[e]===1?1:0)+suf[j+1][e+1];
+            if(c<best) best=c;
+          }
+        }
+      }
+      suf[j][i]=best;
+    }
+  }
+  const out=[];
+  const cur=new Uint8Array(L);
+  function rec(j, pos, dist){
+    if(out.length>=cap) return;
+    if(dist+suf[j][pos]>dmax) return;
+    if(j===k){
+      for(let t=pos;t<L;t++) cur[t]=0;
+      out.push(cur.slice()); return;
+    }
+    if(pos<L && fixed[pos]!==1){
+      const nd=dist+(line[pos]===1?1:0);
+      if(nd+suf[j][pos+1]<=dmax){ cur[pos]=0; rec(j, pos+1, nd); }
+    }
+    const len=clue[j], e=pos+len;
+    if(e<=L){
+      let ok=true, bc=0;
+      for(let t=pos;t<e;t++){ if(fixed[t]===0){ ok=false; break; } if(line[t]===0) bc++; }
+      if(ok){
+        if(j===k-1){
+          if(dist+bc+suf[k][e]<=dmax){
+            for(let t=pos;t<e;t++) cur[t]=1;
+            rec(k, e, dist+bc);
+            for(let t=pos;t<e;t++) cur[t]=0;
+          }
+        } else if(e<L && fixed[e]!==1){
+          const nd=dist+bc+(line[e]===1?1:0);
+          if(nd+suf[j+1][e+1]<=dmax){
+            for(let t=pos;t<e;t++) cur[t]=1;
+            cur[e]=0;
+            rec(j+1, e+1, nd);
+            for(let t=pos;t<e;t++) cur[t]=0;
+          }
+        }
+      }
+    }
+    if(out.length>=cap) return;
+  }
+  rec(0,0,0);
+  return out;
+}
+
+function repairAStar(puzzle, opts={}){
+  const costGate=opts.costGate??12;
+  const dcap=opts.dcap??2;
+  const fmax=opts.fmax??30;
+  const expCap=opts.expCap??15000;
+  const belief=runBP(puzzle, 40, 0.8);
+  if(!belief) return null;
+  const {width:W,height:H,rows,cols}=puzzle;
+  const g0=new Uint8Array(W*H);
+  for(let i=0;i<g0.length;i++) g0[i]=belief[i]>=0.5?1:0;
+  const lineR=new Uint8Array(W), lineC=new Uint8Array(H);
+  const rowCostOfGrid=(grid,y)=>{ for(let x=0;x<W;x++) lineR[x]=grid[y*W+x]; return minFlipsFast(lineR.subarray(0,W), rows[y]); };
+  const colCostOfGrid=(grid,x)=>{ for(let y=0;y<H;y++) lineC[y]=grid[y*W+x]; return minFlipsFast(lineC.subarray(0,H), cols[x]); };
+  const rootRC=new Uint8Array(H), rootCC=new Uint8Array(W);
+  let rootTotal=0, rootRS=0, rootCS=0;
+  for(let y=0;y<H;y++){ rootRC[y]=rowCostOfGrid(g0,y); rootTotal+=rootRC[y]; rootRS+=rootRC[y]; }
+  for(let x=0;x<W;x++){ rootCC[x]=colCostOfGrid(g0,x); rootTotal+=rootCC[x]; rootCS+=rootCC[x]; }
+  if(rootTotal>costGate) return null;
+  const hOf=(flips,total,rs,cs)=>flips+Math.max(Math.ceil(total/2), Math.max(rs,cs));
+  const heap=[];
+  const hless=(a,b)=> a.f<b.f || (a.f===b.f && (a.total<b.total || (a.total===b.total && a.flips<b.flips)));
+  const hpush=(n)=>{ heap.push(n); let i=heap.length-1; while(i>0){ const par=(i-1)>>1; if(!hless(heap[i],heap[par])) break; const t=heap[i]; heap[i]=heap[par]; heap[par]=t; i=par; } };
+  const hpop=()=>{ const top=heap[0], last=heap.pop(); if(heap.length){ heap[0]=last; let i=0; for(;;){ const l=2*i+1, r=l+1; let m=i; if(l<heap.length && hless(heap[l],heap[m])) m=l; if(r<heap.length && hless(heap[r],heap[m])) m=r; if(m===i) break; const t=heap[i]; heap[i]=heap[m]; heap[m]=t; i=m; } } return top; };
+  const mask=new Uint8Array(W*H);
+  const lineBuf=new Uint8Array(Math.max(W,H));
+  const fixedBuf=new Int8Array(Math.max(W,H));
+  const seen=new Set();
+  let expansions=0, solved=null;
+  const root={f:hOf(0,rootTotal,rootRS,rootCS), flips:0, total:rootTotal, rs:rootRS, cs:rootCS, fa:[], rc:rootRC, cc:rootCC};
+  hpush(root); seen.add('');
+  while(heap.length){
+    const N=hpop();
+    expansions++;
+    if(expansions>expCap) break;
+    if(N.total===0){ solved=N; break; }
+    for(const c of N.fa) mask[c]=1;
+    let bi=-1, bIsRow=true, bCost=-1;
+    for(let y=0;y<H;y++) if(N.rc[y]>bCost){ bCost=N.rc[y]; bi=y; bIsRow=true; }
+    for(let x=0;x<W;x++) if(N.cc[x]>bCost){ bCost=N.cc[x]; bi=x; bIsRow=false; }
+    if(bCost<=0){ for(const c of N.fa) mask[c]=0; continue; }
+    const L=bIsRow?W:H;
+    const clue=bIsRow?rows[bi]:cols[bi];
+    for(let i=0;i<L;i++){
+      const c=bIsRow? bi*W+i : i*W+bi;
+      lineBuf[i]=g0[c]^mask[c];
+      fixedBuf[i]= mask[c]? lineBuf[i] : -1;
+    }
+    const pls=enumPlacementsWithin(lineBuf.subarray(0,L), clue, fixedBuf.subarray(0,L), dcap, 64);
+    for(const pl of pls){
+      const changed=[];
+      for(let i=0;i<L;i++) if(pl[i]!==lineBuf[i]) changed.push(bIsRow? bi*W+i : i*W+bi);
+      if(changed.length===0) continue;
+      const nfa=N.fa.concat(changed); nfa.sort((a,b)=>a-b);
+      const key=nfa.join(',');
+      if(seen.has(key)) continue;
+      const nrc=N.rc.slice(), ncc=N.cc.slice();
+      let ntotal=N.total, nrs=N.rs, ncs=N.cs;
+      if(bIsRow){ ntotal-=nrc[bi]; nrs-=nrc[bi]; nrc[bi]=0; }
+      else { ntotal-=ncc[bi]; ncs-=ncc[bi]; ncc[bi]=0; }
+      for(const c of changed){
+        if(bIsRow){
+          const x=c%W;
+          ntotal-=ncc[x]; ncs-=ncc[x];
+          for(let y=0;y<H;y++){ const cc2=y*W+x; lineC[y]=g0[cc2]^mask[cc2]^(cc2===c?1:0); }
+          const v=minFlipsFast(lineC.subarray(0,H), cols[x]);
+          ncc[x]=v; ntotal+=v; ncs+=v;
+        } else {
+          const y=(c/W)|0;
+          ntotal-=nrc[y]; nrs-=nrc[y];
+          for(let x=0;x<W;x++){ const cc2=y*W+x; lineR[x]=g0[cc2]^mask[cc2]^(cc2===c?1:0); }
+          const v=minFlipsFast(lineR.subarray(0,W), rows[y]);
+          nrc[y]=v; ntotal+=v; nrs+=v;
+        }
+      }
+      const nflips=nfa.length;
+      const f=hOf(nflips, ntotal, nrs, ncs);
+      if(f>fmax) continue;
+      if(ntotal===0){ solved={f, flips:nflips, total:0, rs:nrs, cs:ncs, fa:nfa, rc:nrc, cc:ncc}; break; }
+      seen.add(key);
+      hpush({f, flips:nflips, total:ntotal, rs:nrs, cs:ncs, fa:nfa, rc:nrc, cc:ncc});
+    }
+    for(const c of N.fa) mask[c]=0;
+    if(solved) break;
+  }
+  if(!solved) return null;
+  const grid=new Int8Array(W*H);
+  for(let i=0;i<W*H;i++) grid[i]=g0[i]===1?FILLED:EMPTY;
+  for(const c of solved.fa) grid[c]= grid[c]===FILLED?EMPTY:FILLED;
+  return verify(puzzle, grid) ? grid : null;
+}
+
 // ---------- driver: read /input, solve each puzzle, write /output ----------
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -910,7 +1121,10 @@ for(const id of readdirSync(IN).sort()){
   let grid = solveBP(puzzle, side >= 60 ? 20000 : 50000);
   if(!grid || !verify(puzzle, grid)){
     const r = makeSolver(puzzle, { budget: budgetFor(puzzle), smartProbe: true, smartCap: 1000000 });
-    grid = (r.solution && verify(puzzle, r.solution)) ? r.solution : new Int8Array(puzzle.width*puzzle.height);
+    grid = (r.solution && verify(puzzle, r.solution)) ? r.solution : null;
+  }
+  if(!grid){
+    grid = repairAStar(puzzle) ?? new Int8Array(puzzle.width*puzzle.height);
   }
   mkdirSync(join(OUT, id), { recursive: true });
   writeFileSync(join(OUT, id, 'solution.txt'), gridText(puzzle, grid));
